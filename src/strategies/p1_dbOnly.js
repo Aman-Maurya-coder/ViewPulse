@@ -6,7 +6,6 @@ async function getPost(id){
     return formatResult(post.rows[0], {
         source: "db",
         dbHit: true,
-        cacheHit: false,
     });
 }
 
