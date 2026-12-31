@@ -42,3 +42,27 @@ Tested with `autocannon -c 500 --latency --renderStatusCodes` against `POST /dev
 1. **Cache Stampede (181x Redundant DB Load):** Over 12 seconds with a 5s TTL, Postgres should have been queried **3 times**. Instead, concurrent expiry bursts triggered **543 `dbHits`**, **462 server-side `500` errors** (pool timeouts), a **0 req/s** throughput stall at the 1st/2.5th percentile, and a `p99` spike to **3,272 ms** (`Max: 3,628 ms`).
 2. **Cache Penetration (100% Cache Bypass):** Nonexistent IDs (`/posts/99999999`) were never cached, resulting in **0 cache hits** and **6,185 `dbHits`**, cutting throughput in half (**568.5 req/s**) and doubling `p50` latency (**711 ms**).
 3. **Fail-Open Resilience Verified:** Under heavy event-loop saturation, `33` `cacheErrors` (300 ms `commandTimeout`) cleanly fell back to Postgres instead of crashing the API.
+
+
+## Phase 3: Singleflight Request Coalescing (`p3_singleflight`)
+
+**Test Profile:** Cache Stampede (`GET /posts/1`, 500 concurrent connections, 12s duration, 5s Valkey TTL) via `.\bench.ps1 -Mode p3 -Test stampede`.
+
+### Phase 2 vs. Phase 3 Comparison (Test B: Cache Stampede)
+
+| Metric | Phase 2 (`p2_naiveCache`) | Phase 3 (`p3_singleflight`) | Delta |
+| :--- | :--- | :--- | :--- |
+| **DB Hits** | 543 | **4** | **-99.3% (135x fewer)** |
+| **Coalesced Requests** | 0 | **687** | **99.4% of misses absorbed in RAM** |
+| **Server `500` Errors** | 269 (client) / 462 (server) | **0** | **100% eliminated** |
+| **Avg Throughput** | 1,140.34 req/s | **1,242.92 req/s** | **+9.0%** (peak: 1,999 req/s) |
+| **Min Throughput (1%)** | 0 req/s (full stall) | **103 req/s** | **No stall** |
+| **p50 Latency** | 324 ms | **307 ms** | **-5.2%** |
+| **p97.5 Latency** | 2,631 ms | **1,224 ms** | **2.1x faster** |
+| **p99 Latency** | 3,272 ms | **1,237 ms** | **2.6x faster** |
+| **Max Latency** | 3,628 ms | **1,964 ms** | **1.8x faster** |
+
+### Key Takeaways
+- **Exact Accounting:** `4 dbHits + 687 coalesced = 691 cacheMisses` with `0` errors across 15,415 server requests (`14,915` client `200`s).
+- **Fail-Open Coalescing:** Under 500c local event-loop saturation, `valkey.get()` hit `88` `cacheErrors` (timeouts) and failed open—Singleflight coalesced those fallbacks too, keeping Postgres at just `4` queries total.
+- **Pool Protection:** Eliminated the `pg.Pool` timeout cliff (`connectionTimeoutMillis: 2000`) and the `0 req/s` stall completely.
